@@ -7,6 +7,8 @@
     "^.+\\.(t|j)s$": "ts-jest"
   },
   "moduleNameMapper": {
-    "^event-types$": "<rootDir>/../../packages/event-types/src/index.ts"
+    "^database$": "<rootDir>/../../packages/database/src/index.ts",
+    "^event-types$": "<rootDir>/../../packages/event-types/src/index.ts",
+    "^messaging$": "<rootDir>/../../packages/messaging/src/index.ts"
   }
 }

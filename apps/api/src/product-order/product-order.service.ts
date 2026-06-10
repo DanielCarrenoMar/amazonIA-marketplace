@@ -3,7 +3,10 @@ import { Prisma } from '@prisma/client';
 import { CreateProductOrderDto, FindOrdersDto, PaginationDto } from 'event-types';
 import { UpdateProductOrderDto } from 'event-types';
 import { OrderStatus, UserRole } from 'event-types';
+import { STREAM_TOPICS } from 'messaging';
 import { PrismaService } from '../prisma/prisma.service';
+import { OutboxService } from '../outbox/outbox.service';
+import { TelemetryIntegrationService } from '../telemetry-integration/telemetry-integration.service';
 
 const allowedOrderStatusTransitions: Record<OrderStatus, readonly OrderStatus[]> = {
   [OrderStatus.PENDING]: [OrderStatus.PAID, OrderStatus.CANCELED],
@@ -16,7 +19,11 @@ const allowedOrderStatusTransitions: Record<OrderStatus, readonly OrderStatus[]>
 
 @Injectable()
 export class ProductOrderService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly outbox: OutboxService,
+    private readonly telemetryIntegration: TelemetryIntegrationService,
+  ) {}
 
   // buyerId comes from the JWT token (req.user.id), NOT from the client body
   async create(buyerId: string, createProductOrderDto: CreateProductOrderDto) {
@@ -195,6 +202,67 @@ export class ProductOrderService {
     return order;
   }
 
+  /**
+   * Returns the order with its IoT telemetry enriched from MongoDB.
+   * If MongoDB is unavailable (circuit OPEN, timeout, or error), telemetry
+   * degrades gracefully to null — the order data from PostgreSQL is always returned.
+   */
+  async findOneWithTelemetry(id: string, reqUser: { id: string; role: UserRole }) {
+    const order = await this.findOne(id, reqUser);
+    const telemetry = await this.telemetryIntegration.getShipmentTelemetry(
+      order.trackingNumber ?? null,
+    );
+    return { ...order, telemetry };
+  }
+
+  /**
+   * Returns a unified chronological timeline merging PostgreSQL status history
+   * with MongoDB IoT telemetry events, sorted oldest-first.
+   * Telemetry degrades gracefully: if MongoDB is unavailable, only order events
+   * are returned and `telemetryAvailable` is set to false.
+   */
+  async getTimeline(id: string, reqUser: { id: string; role: UserRole }) {
+    const order = await this.findOne(id, reqUser);
+    const telemetry = await this.telemetryIntegration.getShipmentTelemetry(
+      order.trackingNumber ?? null,
+      100,
+    );
+
+    const orderEvents = order.statusHistory.map((h) => ({
+      type: 'order_event' as const,
+      timestamp: h.createdAt.toISOString(),
+      source: 'postgresql' as const,
+      historyId: h.id,
+      previousStatus: (h.previousStatus as OrderStatus) ?? null,
+      newStatus: h.newStatus as OrderStatus,
+      statusNote: h.statusNote,
+    }));
+
+    const telemetryEvents = (telemetry ?? []).map((e) => ({
+      type: 'telemetry' as const,
+      timestamp: e.recorded_at,
+      source: 'mongodb' as const,
+      event_id: e.event_id,
+      event_type: e.event_type,
+      temperature_celsius: e.telemetry.temperature_celsius,
+      shock_g_force: e.telemetry.shock_g_force,
+      location: e.location,
+      shipment_status: e.business_context.status,
+      scan_type: e.business_context.scan_type,
+    }));
+
+    const items = [...orderEvents, ...telemetryEvents].sort(
+      (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime(),
+    );
+
+    return {
+      orderId: order.id,
+      trackingNumber: order.trackingNumber ?? null,
+      telemetryAvailable: telemetry !== null,
+      items,
+    };
+  }
+
   // Find a single order ensuring it belongs to the given buyerId
   async findOneForBuyer(id: string, buyerId: string) {
     const order = await this.prisma.productOrder.findUnique({
@@ -270,6 +338,16 @@ export class ProductOrderService {
         }
       }
 
+      if (statusChanged && nextStatus === OrderStatus.SHIPPED) {
+        const finalTrackingNumber = orderData.trackingNumber || currentOrder.trackingNumber;
+        const finalCarrierId = orderData.carrierId || currentOrder.carrierId;
+        if (!finalTrackingNumber || !finalCarrierId) {
+          throw new BadRequestException(
+            'Se requiere un trackingNumber y un carrierId (empresa logística) al marcar la orden como enviada',
+          );
+        }
+      }
+
       const updatedOrder = await tx.productOrder.update({
         where: { id },
         data: orderData,
@@ -298,6 +376,27 @@ export class ProductOrderService {
             data: { stockAvailable: { increment: currentOrder.quantity } },
           });
         }
+
+        // 1.6 Append an outbox event atomically — same transaction guarantees ACID consistency
+        await this.outbox.append(
+          tx,
+          'ProductOrder',
+          id,
+          `order.${nextStatus.toLowerCase()}`,
+          {
+            orderId: id,
+            productId: currentOrder.productId,
+            buyerId: currentOrder.buyerId,
+            sellerId: currentOrder.product?.sellerId ?? null,
+            quantity: currentOrder.quantity,
+            totalAmount: currentOrder.totalAmount.toString(),
+            previousStatus: currentOrder.currentStatus,
+            newStatus: nextStatus,
+            changedByUserId: reqUser.id,
+            trackingNumber: updatedOrder.trackingNumber,
+            topic: STREAM_TOPICS.SHIPMENT_EVENTS,
+          },
+        );
       }
 
       // 2. Seller Rating: If the buyer left a rating for the seller, recalculate the seller's global rating

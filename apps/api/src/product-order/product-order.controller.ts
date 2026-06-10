@@ -63,13 +63,19 @@ export class ProductOrderController {
   @UseGuards(JwtAuthGuard)
   @Get(':id')
   findOne(@Param('id', ParseUUIDPipe) id: string, @Request() req: any) {
-    return this.productOrderService.findOne(id, req.user);
+    return this.productOrderService.findOneWithTelemetry(id, req.user);
   }
 
   @UseGuards(JwtAuthGuard)
   @Get(':id/history')
   findHistory(@Param('id', ParseUUIDPipe) id: string, @Request() req: any) {
     return this.productOrderService.findHistory(id, req.user);
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Get(':id/timeline')
+  getTimeline(@Param('id', ParseUUIDPipe) id: string, @Request() req: any) {
+    return this.productOrderService.getTimeline(id, req.user);
   }
 
   // Login required. Service enforces buyer/admin/seller ownership rules.
