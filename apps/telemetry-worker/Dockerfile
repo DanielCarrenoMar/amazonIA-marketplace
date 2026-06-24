@@ -45,11 +45,14 @@ COPY --from=pruner /monorepo/out/full/ .
 
 RUN pnpm turbo build --filter=telemetry-worker
 
+# 3c. Aislar el microservicio y sus dependencias de producción (sin symlinks)
+RUN pnpm deploy --filter=telemetry-worker --prod --legacy /deploy/telemetry-worker
+
 # ─── Stage 4: Runtime ─────────────────────────────────────────────────────────
 FROM node:22-alpine AS runtime
 
 LABEL org.opencontainers.image.title="amazonia-telemetry-worker" \
-      org.opencontainers.image.description="Consumidor Redis Streams → MongoDB Atlas para telemetría IoT de AmazonIA"
+    org.opencontainers.image.description="Consumidor Redis Streams → MongoDB Atlas para telemetría IoT de AmazonIA"
 
 RUN apk add --no-cache dumb-init
 
@@ -59,9 +62,11 @@ RUN addgroup --system --gid 1001 nodejs \
 
 WORKDIR /app
 
+# Copiar el servicio aislado por pnpm deploy (contiene package.json y node_modules standalone)
+COPY --from=builder --chown=nestjs:nodejs /deploy/telemetry-worker ./
+
+# Copiar explícitamente el build compilado (dist/) ya que pnpm deploy ignora carpetas .gitignored
 COPY --from=builder --chown=nestjs:nodejs /monorepo/apps/telemetry-worker/dist ./dist
-COPY --from=builder --chown=nestjs:nodejs /monorepo/apps/telemetry-worker/node_modules ./node_modules
-COPY --from=builder --chown=nestjs:nodejs /monorepo/packages ./packages
 
 USER nestjs
 
