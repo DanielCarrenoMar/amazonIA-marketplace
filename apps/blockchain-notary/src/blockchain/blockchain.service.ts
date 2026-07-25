@@ -69,66 +69,99 @@ export class BlockchainService implements OnModuleInit {
     this.logger.log(`Wallet: ${this.wallet.address}`);
   }
 
+  private txLock = Promise.resolve();
+
+  /**
+   * Ejecuta transacciones de escritura en la blockchain de forma estrictamente secuencial (Mutex/Queue).
+   * Esto previene colisiones de Nonce ('nonce too low' / 'nonce has already been used')
+   * cuando el backend procesa múltiples solicitudes o llamadas concurrentes en producción.
+   */
+  private async executeWithLock<T>(fn: () => Promise<T>): Promise<T> {
+    const previous = this.txLock;
+    let releaseLock: () => void;
+    this.txLock = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+
+    try {
+      await previous;
+    } catch {
+      // Ignorar errores de la transacción anterior para mantener la cola activa
+    }
+
+    try {
+      return await fn();
+    } finally {
+      releaseLock!();
+    }
+  }
+
   /**
    * Registra una transacción en el smart contract NotaryRegistry.
    * Esta es la función principal heredada del microservicio.
    */
   async registerTransaction(params: RegisterTransactionParams): Promise<TransactionResult> {
-    if (!this.contract) {
-      throw new Error('Legacy NotaryRegistry contract is not configured (CONTRACT_ADDRESS not set)');
-    }
-    this.logger.log(`Sending transaction to blockchain for order: ${params.orderId}`);
+    return this.executeWithLock(async () => {
+      if (!this.contract) {
+        throw new Error('Legacy NotaryRegistry contract is not configured (CONTRACT_ADDRESS not set)');
+      }
+      this.logger.log(`Sending transaction to blockchain for order: ${params.orderId}`);
 
-    const amountInWei = ethers.parseUnits(params.amount.toString(), 18);
+      const amountInWei = ethers.parseUnits(params.amount.toString(), 18);
 
-    const tx = await this.contract.registerTransaction(
-      params.orderId,
-      amountInWei,
-      params.paymentMethod,
-      params.productHash,
-      params.buyerId,
-      params.sellerId,
-    );
+      const tx = await this.contract.registerTransaction(
+        params.orderId,
+        amountInWei,
+        params.paymentMethod,
+        params.productHash,
+        params.buyerId,
+        params.sellerId,
+      );
 
-    this.logger.log(`Transaction sent, waiting for confirmation. Hash: ${tx.hash}`);
+      this.logger.log(`Transaction sent, waiting for confirmation. Hash: ${tx.hash}`);
 
-    const receipt = await tx.wait(1);
+      const receipt = await tx.wait(1);
 
-    this.logger.log(`Transaction confirmed in block ${receipt.blockNumber}`);
+      this.logger.log(`Transaction confirmed in block ${receipt.blockNumber}`);
 
-    return {
-      transactionHash: receipt.hash,
-      blockNumber: receipt.blockNumber,
-      gasUsed: receipt.gasUsed.toString(),
-    };
+      return {
+        transactionHash: receipt.hash,
+        blockNumber: receipt.blockNumber,
+        gasUsed: receipt.gasUsed.toString(),
+      };
+    });
   }
 
   /**
    * Asigna un rol (NONE = 0, MEMBER = 1, ELDER = 2) a un miembro en blockchain.
    */
   async assignRole(member: string, userId: string, role: number): Promise<TransactionResult> {
-    this.logger.log(`Assigning role ${role} to ${member} (${userId}) on-chain`);
-    const tx = await this.governanceContract.assignRole(member, userId, role);
-    const receipt = await tx.wait(1);
-    return {
-      transactionHash: receipt.hash,
-      blockNumber: receipt.blockNumber,
-      gasUsed: receipt.gasUsed.toString(),
-    };
+    return this.executeWithLock(async () => {
+      this.logger.log(`Assigning role ${role} to ${member} (${userId}) on-chain`);
+      const tx = await this.governanceContract.assignRole(member, userId, role);
+      const receipt = await tx.wait(1);
+      return {
+        transactionHash: receipt.hash,
+        blockNumber: receipt.blockNumber,
+        gasUsed: receipt.gasUsed.toString(),
+      };
+    });
   }
 
   /**
    * Transfiere el rol de Elder a una nueva dirección.
    */
   async transferEldership(newElder: string): Promise<TransactionResult> {
-    this.logger.log(`Transferring eldership to ${newElder} on-chain`);
-    const tx = await this.governanceContract.transferEldership(newElder);
-    const receipt = await tx.wait(1);
-    return {
-      transactionHash: receipt.hash,
-      blockNumber: receipt.blockNumber,
-      gasUsed: receipt.gasUsed.toString(),
-    };
+    return this.executeWithLock(async () => {
+      this.logger.log(`Transferring eldership to ${newElder} on-chain`);
+      const tx = await this.governanceContract.transferEldership(newElder);
+      const receipt = await tx.wait(1);
+      return {
+        transactionHash: receipt.hash,
+        blockNumber: receipt.blockNumber,
+        gasUsed: receipt.gasUsed.toString(),
+      };
+    });
   }
 
   /**
@@ -141,61 +174,69 @@ export class BlockchainService implements OnModuleInit {
     proposerUserId: string,
     deadline: number,
   ): Promise<TransactionResult> {
-    this.logger.log(`Creating proposal ${proposalId} on-chain`);
-    const tx = await this.governanceContract.createProposal(
-      proposalId,
-      contentHash,
-      proposerUserId,
-      deadline,
-    );
-    const receipt = await tx.wait(1);
-    return {
-      transactionHash: receipt.hash,
-      blockNumber: receipt.blockNumber,
-      gasUsed: receipt.gasUsed.toString(),
-    };
+    return this.executeWithLock(async () => {
+      this.logger.log(`Creating proposal ${proposalId} on-chain`);
+      const tx = await this.governanceContract.createProposal(
+        proposalId,
+        contentHash,
+        proposerUserId,
+        deadline,
+      );
+      const receipt = await tx.wait(1);
+      return {
+        transactionHash: receipt.hash,
+        blockNumber: receipt.blockNumber,
+        gasUsed: receipt.gasUsed.toString(),
+      };
+    });
   }
 
   /**
    * Registra un voto para una propuesta on-chain.
    */
   async castVote(proposalId: string, voter: string, inFavor: boolean): Promise<TransactionResult> {
-    this.logger.log(`Casting vote on proposal ${proposalId} for voter ${voter} on-chain`);
-    const tx = await this.governanceContract.vote(proposalId, voter, inFavor);
-    const receipt = await tx.wait(1);
-    return {
-      transactionHash: receipt.hash,
-      blockNumber: receipt.blockNumber,
-      gasUsed: receipt.gasUsed.toString(),
-    };
+    return this.executeWithLock(async () => {
+      this.logger.log(`Casting vote on proposal ${proposalId} for voter ${voter} on-chain`);
+      const tx = await this.governanceContract.vote(proposalId, voter, inFavor);
+      const receipt = await tx.wait(1);
+      return {
+        transactionHash: receipt.hash,
+        blockNumber: receipt.blockNumber,
+        gasUsed: receipt.gasUsed.toString(),
+      };
+    });
   }
 
   /**
    * Veta una propuesta on-chain.
    */
   async vetoProposal(proposalId: string, reason: string): Promise<TransactionResult> {
-    this.logger.log(`Vetoing proposal ${proposalId} on-chain. Reason: ${reason}`);
-    const tx = await this.governanceContract.veto(proposalId, reason);
-    const receipt = await tx.wait(1);
-    return {
-      transactionHash: receipt.hash,
-      blockNumber: receipt.blockNumber,
-      gasUsed: receipt.gasUsed.toString(),
-    };
+    return this.executeWithLock(async () => {
+      this.logger.log(`Vetoing proposal ${proposalId} on-chain. Reason: ${reason}`);
+      const tx = await this.governanceContract.veto(proposalId, reason);
+      const receipt = await tx.wait(1);
+      return {
+        transactionHash: receipt.hash,
+        blockNumber: receipt.blockNumber,
+        gasUsed: receipt.gasUsed.toString(),
+      };
+    });
   }
 
   /**
    * Finaliza una propuesta on-chain.
    */
   async finalizeProposal(proposalId: string): Promise<TransactionResult> {
-    this.logger.log(`Finalizing proposal ${proposalId} on-chain`);
-    const tx = await this.governanceContract.finalizeProposal(proposalId);
-    const receipt = await tx.wait(1);
-    return {
-      transactionHash: receipt.hash,
-      blockNumber: receipt.blockNumber,
-      gasUsed: receipt.gasUsed.toString(),
-    };
+    return this.executeWithLock(async () => {
+      this.logger.log(`Finalizing proposal ${proposalId} on-chain`);
+      const tx = await this.governanceContract.finalizeProposal(proposalId);
+      const receipt = await tx.wait(1);
+      return {
+        transactionHash: receipt.hash,
+        blockNumber: receipt.blockNumber,
+        gasUsed: receipt.gasUsed.toString(),
+      };
+    });
   }
 
   /**
@@ -235,28 +276,30 @@ export class BlockchainService implements OnModuleInit {
     orderId: string,
     tokenURI: string,
   ): Promise<TransactionResult & { tokenId: string }> {
-    this.logger.log(`Minting NFT for artisan ${artisanAddress} to recipient ${recipientAddress} for order: ${orderId}`);
-    
-    // Convertir el orderId (UUID string) en un uint256 único usando keccak256
-    const tokenId = BigInt(ethers.keccak256(ethers.toUtf8Bytes(orderId)));
-    
-    const tx = await this.nftFactoryContract.mintNFTForProduct(
-      artisanAddress,
-      recipientAddress,
-      tokenId,
-      tokenURI,
-    );
-    
-    this.logger.log(`NFT Minting transaction sent, waiting for confirmation. Hash: ${tx.hash}`);
-    const receipt = await tx.wait(1);
-    this.logger.log(`NFT Minting transaction confirmed in block ${receipt.blockNumber}`);
-    
-    return {
-      transactionHash: receipt.hash,
-      blockNumber: receipt.blockNumber,
-      gasUsed: receipt.gasUsed.toString(),
-      tokenId: tokenId.toString(),
-    };
+    return this.executeWithLock(async () => {
+      this.logger.log(`Minting NFT for artisan ${artisanAddress} to recipient ${recipientAddress} for order: ${orderId}`);
+      
+      // Convertir el orderId (UUID string) en un uint256 único usando keccak256
+      const tokenId = BigInt(ethers.keccak256(ethers.toUtf8Bytes(orderId)));
+      
+      const tx = await this.nftFactoryContract.mintNFTForProduct(
+        artisanAddress,
+        recipientAddress,
+        tokenId,
+        tokenURI,
+      );
+      
+      this.logger.log(`NFT Minting transaction sent, waiting for confirmation. Hash: ${tx.hash}`);
+      const receipt = await tx.wait(1);
+      this.logger.log(`NFT Minting transaction confirmed in block ${receipt.blockNumber}`);
+      
+      return {
+        transactionHash: receipt.hash,
+        blockNumber: receipt.blockNumber,
+        gasUsed: receipt.gasUsed.toString(),
+        tokenId: tokenId.toString(),
+      };
+    });
   }
 
   /**
